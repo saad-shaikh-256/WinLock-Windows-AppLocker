@@ -8,10 +8,10 @@ import ctypes
 
 # --- CONFIGURATION ---
 TARGET_APPS = ["msedge.exe", "chrome.exe", "brave.exe", "opera.exe"]
-SECRET_CODE = "1234"  # Edit your passcode here
+SECRET_CODE = "1234"  # Default PIN
 authorized_apps = set()
 
-# --- DESIGN PALETTE (Windows 11 Light/Dark Mode) ---
+# --- DESIGN PALETTE ---
 COLOR_BG = ("#f3f3f3", "#0a0a0a")
 COLOR_CARD = ("#ffffff", "#1c1c1c")
 COLOR_TEXT = ("#1a1a1a", "#ffffff")
@@ -29,12 +29,10 @@ class AdaptiveSecurityLock(ctk.CTk):
         self.app_name = app_name
         ctk.set_appearance_mode("system")
 
-        # Strict Security: Solid Fullscreen & Topmost
         self.attributes("-fullscreen", True)
         self.attributes("-topmost", True)
         self.configure(fg_color=COLOR_BG)
 
-        # The Central Card
         self.card = ctk.CTkFrame(
             self,
             fg_color=COLOR_CARD,
@@ -47,7 +45,6 @@ class AdaptiveSecurityLock(ctk.CTk):
         self.card.place(relx=0.5, rely=0.5, anchor="center")
         self.card.grid_propagate(False)
 
-        # UI Elements
         self.icon_label = ctk.CTkLabel(
             self.card, text="", font=("Segoe Fluent Icons", 72), text_color=WIN_BLUE
         )
@@ -126,7 +123,7 @@ class AdaptiveSecurityLock(ctk.CTk):
         self.cancel_btn.pack(side="left")
 
         self.bind("<Return>", lambda e: self.validate())
-        self.protocol("WM_DELETE_WINDOW", lambda: None)  # Prevents closing via Alt+F4
+        self.protocol("WM_DELETE_WINDOW", lambda: None)
 
     def validate(self):
         if self.entry.get() == SECRET_CODE:
@@ -138,24 +135,29 @@ class AdaptiveSecurityLock(ctk.CTk):
             self.after(1000, lambda: self.entry.configure(border_color=COLOR_BORDER))
 
     def close_this_browser(self):
-        """Shuts down the specific app that triggered the lock"""
+        """Strictly terminates all instances of the browser before closing lock"""
+        target = self.app_name.lower()
+        # Kill every single process associated with this browser
         for proc in psutil.process_iter(["name"]):
-            if proc.info["name"].lower() == self.app_name.lower():
-                try:
+            try:
+                if proc.info["name"].lower() == target:
                     proc.kill()
-                except:
-                    pass
+            except:
+                pass
+        # Give the OS a tiny bit of time to clean up the process list
+        time.sleep(0.2)
         self.destroy()
 
 
+# --- SYSTEM UTILITIES ---
+
+
 def is_windows_locked():
-    """Detects if Win+L was pressed"""
     res = ctypes.windll.user32.GetForegroundWindow()
     return res == 0
 
 
 def kill_existing_instance():
-    """Kills old versions of the script on reload"""
     current_pid = os.getpid()
     for proc in psutil.process_iter(["pid", "name", "cmdline"]):
         try:
@@ -169,7 +171,6 @@ def kill_existing_instance():
 
 
 def add_to_startup():
-    """Self-registers as a background startup service"""
     script_path = os.path.realpath(sys.argv[0])
     pythonw_exe = sys.executable.lower().replace("python.exe", "pythonw.exe")
     cmd = f'"{pythonw_exe}" "{script_path}"'
@@ -192,24 +193,23 @@ def start_service():
     add_to_startup()
 
     while True:
-        # Security: Re-lock everything if Windows was locked (Win+L)
         if is_windows_locked():
             authorized_apps.clear()
 
-        # Get list of currently running target apps
         running_targets = []
         for proc in psutil.process_iter(["name"]):
-            name = proc.info["name"].lower()
-            if name in TARGET_APPS:
-                running_targets.append(name)
+            try:
+                name = proc.info["name"].lower()
+                if name in TARGET_APPS:
+                    running_targets.append(name)
+            except:
+                pass
 
-        # Trigger lock for any unauthorized running apps
         for app in running_targets:
             if app not in authorized_apps:
                 lock_ui = AdaptiveSecurityLock(app)
                 lock_ui.mainloop()
 
-        # Cleanup Guest List for closed apps
         for auth_app in list(authorized_apps):
             if auth_app not in running_targets:
                 authorized_apps.remove(auth_app)
