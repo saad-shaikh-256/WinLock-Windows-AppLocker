@@ -1,15 +1,16 @@
 import psutil
 import customtkinter as ctk
 import time
-import os
 import sys
 import winreg as reg
 import ctypes
+from pathlib import Path
 
 # --- CONFIGURATION ---
 TARGET_APPS = ["msedge.exe", "chrome.exe", "brave.exe", "opera.exe"]
 SECRET_CODE = "1234"  # Default PIN
 authorized_apps = set()
+instance_mutex = None
 
 # --- DESIGN PALETTE ---
 COLOR_BG = ("#f3f3f3", "#0a0a0a")
@@ -135,17 +136,59 @@ class AdaptiveSecurityLock(ctk.CTk):
             self.after(1000, lambda: self.entry.configure(border_color=COLOR_BORDER))
 
     def close_this_browser(self):
-        """Strictly terminates all instances of the browser before closing lock"""
+        """Close the browser gracefully, forcing only processes that remain."""
         target = self.app_name.lower()
-        # Kill every single process associated with this browser
-        for proc in psutil.process_iter(["name"]):
+
+        target_pids = set()
+        for proc in psutil.process_iter(["pid", "name"]):
             try:
-                if proc.info["name"].lower() == target:
-                    proc.kill()
-            except:
+                if (proc.info.get("name") or "").lower() == target:
+                    target_pids.add(proc.info["pid"])
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
                 pass
-        # Give the OS a tiny bit of time to clean up the process list
-        time.sleep(0.2)
+
+        if target_pids:
+            user32 = ctypes.windll.user32
+            enum_callback = ctypes.WINFUNCTYPE(
+                ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p
+            )
+
+            def request_window_close(hwnd, _):
+                pid = ctypes.c_ulong()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value in target_pids:
+                    user32.PostMessageW(hwnd, 0x0010, 0, 0)  # WM_CLOSE
+                return True
+
+            user32.EnumWindows(enum_callback(request_window_close), 0)
+
+        graceful_deadline = time.monotonic() + 4
+        while time.monotonic() < graceful_deadline:
+            if not any_process_named(target):
+                break
+            time.sleep(0.2)
+
+        # Browsers may leave helper processes behind after their windows close.
+        # Use a bounded fallback so Cancel cannot leave the lock screen stuck.
+        force_deadline = time.monotonic() + 3
+        clear_checks = 0
+        while time.monotonic() < force_deadline and clear_checks < 2:
+            matches = []
+            for proc in psutil.process_iter(["name"]):
+                try:
+                    if (proc.info.get("name") or "").lower() == target:
+                        matches.append(proc)
+                        proc.kill()
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+
+            if matches:
+                clear_checks = 0
+                psutil.wait_procs(matches, timeout=0.5)
+            else:
+                clear_checks += 1
+                time.sleep(0.25)
+
         self.destroy()
 
 
@@ -157,22 +200,47 @@ def is_windows_locked():
     return res == 0
 
 
-def kill_existing_instance():
-    current_pid = os.getpid()
-    for proc in psutil.process_iter(["pid", "name", "cmdline"]):
+def any_process_named(target):
+    """Return whether a process with the given executable name is running."""
+    for proc in psutil.process_iter(["name"]):
         try:
-            if "python" in proc.info["name"].lower() and any(
-                "main.pyw" in cmd for cmd in proc.info["cmdline"]
-            ):
-                if proc.info["pid"] != current_pid:
-                    proc.kill()
-        except:
+            if (proc.info.get("name") or "").lower() == target:
+                return True
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
             pass
+    return False
+
+
+def get_running_targets():
+    """Return each configured application at most once per process scan."""
+    running_targets = set()
+    for proc in psutil.process_iter(["name"]):
+        try:
+            name = (proc.info.get("name") or "").lower()
+            if name in TARGET_APPS:
+                running_targets.add(name)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return running_targets
+
+
+def ensure_single_instance():
+    """Allow only one WinLock instance without terminating Python processes."""
+    global instance_mutex
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateMutexW.restype = ctypes.c_void_p
+    instance_mutex = kernel32.CreateMutexW(None, False, r"Local\WinLockApp")
+    if not instance_mutex:
+        raise ctypes.WinError()
+    if kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+        sys.exit(0)
 
 
 def add_to_startup():
-    script_path = os.path.realpath(sys.argv[0])
-    pythonw_exe = sys.executable.lower().replace("python.exe", "pythonw.exe")
+    script_path = str(Path(sys.argv[0]).resolve())
+    executable = Path(sys.executable)
+    pythonw_candidate = executable.with_name("pythonw.exe")
+    pythonw_exe = pythonw_candidate if pythonw_candidate.exists() else executable
     cmd = f'"{pythonw_exe}" "{script_path}"'
     try:
         key = reg.OpenKey(
@@ -183,27 +251,22 @@ def add_to_startup():
         )
         reg.SetValueEx(key, "WinLockApp", 0, reg.REG_SZ, cmd)
         reg.CloseKey(key)
-    except:
-        pass
+    except OSError as error:
+        print(f"Unable to configure WinLock auto-start: {error}", file=sys.stderr)
 
 
 def start_service():
     global authorized_apps
-    kill_existing_instance()
+    ensure_single_instance()
     add_to_startup()
 
     while True:
         if is_windows_locked():
             authorized_apps.clear()
 
-        running_targets = []
-        for proc in psutil.process_iter(["name"]):
-            try:
-                name = proc.info["name"].lower()
-                if name in TARGET_APPS:
-                    running_targets.append(name)
-            except:
-                pass
+        # Browsers use multiple processes with the same executable name. Treat
+        # each protected application as one target per scan.
+        running_targets = get_running_targets()
 
         for app in running_targets:
             if app not in authorized_apps:
